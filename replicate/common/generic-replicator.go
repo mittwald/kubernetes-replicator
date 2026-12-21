@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/apimachinery/pkg/labels"
@@ -66,6 +67,12 @@ type GenericReplicator struct {
 
 	// ownerScopes caches whether owner reference kinds ("<apiVersion>/<kind>") are cluster-scoped.
 	ownerScopes GenericMap[string, bool]
+
+	// synced records that the initial sync has completed. HasSynced never
+	// goes back to false once it has returned true, so caching it lets
+	// Synced (and with it the /readyz probe) return without waiting on the
+	// informer's queue lock, which is held while a source is replicated.
+	synced atomic.Bool
 }
 
 // NewGenericReplicator creates a new generic replicator
@@ -147,8 +154,17 @@ func (r *GenericReplicator) IsReplicationPermitted(object *metav1.ObjectMeta, so
 }
 
 func (r *GenericReplicator) Synced() bool {
-	return r.Controller.HasSynced() &&
+	if r.synced.Load() {
+		return true
+	}
+
+	synced := r.Controller.HasSynced() &&
 		namespaceWatcher.NamespaceController != nil && namespaceWatcher.NamespaceController.HasSynced()
+	if synced {
+		r.synced.Store(true)
+	}
+
+	return synced
 }
 
 func (r *GenericReplicator) Run() {
