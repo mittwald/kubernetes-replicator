@@ -321,24 +321,6 @@ func (r *GenericReplicator) ResourceAdded(obj interface{}) {
 			logger.WithError(err).Error("failed to update cache")
 		}
 	}
-	source, ok := r.DependentMap[sourceKey]
-	if ok {
-		logger.Debugf("objectMeta %s has source %s", sourceKey, source)
-
-		sourceObject, exists, err := r.Store.GetByKey(source)
-		if err != nil {
-			logger.Debugf("could not get source %s %s: %s", r.Kind, source, err)
-			return
-		} else if !exists {
-			logger.Debugf("could not get source %s %s: does not exist", r.Kind, source)
-			return
-		}
-		targetMap := map[string]interface{}{MustGetKey(obj): ""}
-		if err := r.updateDependents(sourceObject, targetMap); err != nil {
-			logger.WithError(err).
-				Errorf("Failed to update cache for %s: %v", MustGetKey(objectMeta), err)
-		}
-	}
 
 	annotations := objectMeta.GetAnnotations()
 
@@ -350,6 +332,7 @@ func (r *GenericReplicator) ResourceAdded(obj interface{}) {
 
 		return
 	}
+	r.removeDependent(sourceKey)
 
 	// Match resources with "replicate-to" annotation
 	if namespacePatterns, ok := annotations[ReplicateTo]; ok {
@@ -391,24 +374,18 @@ func (r *GenericReplicator) resourceAddedReplicateFrom(sourceLocation string, ta
 
 	if targetNamespace := MustGetObject(target).GetNamespace(); r.NamespaceFilter.ShouldExclude(targetNamespace) {
 		logger.Infof("not replicating into %s: namespace %s is excluded", cacheKey, targetNamespace)
+		r.removeDependent(cacheKey)
 		return nil
 	}
 
 	v := strings.SplitN(sourceLocation, "/", 2)
 
-	if len(v) < 2 {
+	if len(v) < 2 || v[0] == "" || v[1] == "" {
+		r.removeDependent(cacheKey)
 		return errors.Errorf("Invalid source location expected '<namespace>/<name>', got '%s'", sourceLocation)
 	}
 
-	if _, ok := r.DependencyMap[sourceLocation]; !ok {
-		r.DependencyMap[sourceLocation] = make(map[string]interface{})
-	}
-
-	r.DependencyMap[sourceLocation][cacheKey] = nil
-
-	if _, ok := r.DependentMap[cacheKey]; !ok {
-		r.DependentMap[cacheKey] = sourceLocation
-	}
+	r.setDependent(cacheKey, sourceLocation)
 
 	sourceObject, exists, err := r.Store.GetByKey(sourceLocation)
 	if err != nil {
@@ -424,6 +401,36 @@ func (r *GenericReplicator) resourceAddedReplicateFrom(sourceLocation string, ta
 	}
 
 	return nil
+}
+
+// setDependent records a pull target and keeps both dependency maps in sync.
+func (r *GenericReplicator) setDependent(dependentKey, sourceKey string) {
+	if oldSource, ok := r.DependentMap[dependentKey]; ok && oldSource != sourceKey {
+		delete(r.DependencyMap[oldSource], dependentKey)
+		if len(r.DependencyMap[oldSource]) == 0 {
+			delete(r.DependencyMap, oldSource)
+		}
+	}
+
+	if _, ok := r.DependencyMap[sourceKey]; !ok {
+		r.DependencyMap[sourceKey] = make(map[string]interface{})
+	}
+	r.DependencyMap[sourceKey][dependentKey] = nil
+	r.DependentMap[dependentKey] = sourceKey
+}
+
+// removeDependent removes a pull target from both dependency maps.
+func (r *GenericReplicator) removeDependent(dependentKey string) {
+	oldSource, ok := r.DependentMap[dependentKey]
+	if !ok {
+		return
+	}
+
+	delete(r.DependentMap, dependentKey)
+	delete(r.DependencyMap[oldSource], dependentKey)
+	if len(r.DependencyMap[oldSource]) == 0 {
+		delete(r.DependencyMap, oldSource)
+	}
 }
 
 // replicateResourceToMatchingNamespaces replicates resources with ReplicateTo annotation
@@ -607,6 +614,7 @@ func (r *GenericReplicator) ResourceDeleted(source interface{}) {
 
 	r.ResourceDeletedReplicateTo(source)
 	r.ResourceDeletedReplicateFrom(source)
+	r.removeDependent(sourceKey)
 
 	r.ReplicateToList.Delete(sourceKey)
 

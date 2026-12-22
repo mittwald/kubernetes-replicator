@@ -64,6 +64,142 @@ func newFakeClient(updates *int64, objects ...runtime.Object) *fake.Clientset {
 	return client
 }
 
+func runPullSourceRebindingScenario(t *testing.T, syncByContent bool) {
+	t.Helper()
+
+	var updates, targetUpdates int64
+	client := newFakeClient(&updates)
+	client.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		cm := action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		if cm.Namespace == "target" && cm.Name == "config" {
+			atomic.AddInt64(&targetUpdates, 1)
+		}
+		return false, nil, nil
+	})
+
+	filter, err := common.NewNamespaceFilter([]string{"protected"})
+	require.NoError(t, err)
+	policy, err := common.NewPushPolicy([]string{"source-.*"})
+	require.NoError(t, err)
+	repl := NewReplicator(client, 0, false, syncByContent, filter, policy)
+	go repl.Run()
+	require.Eventually(t, repl.Synced, waitFor, tick)
+
+	ctx := context.Background()
+	get := func(namespace, name string) (*corev1.ConfigMap, error) {
+		return client.CoreV1().ConfigMaps(namespace).Get(ctx, name, metav1.GetOptions{})
+	}
+	update := func(t *testing.T, cm *corev1.ConfigMap) *corev1.ConfigMap {
+		t.Helper()
+		updated, err := client.CoreV1().ConfigMaps(cm.Namespace).Update(ctx, cm, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		return updated
+	}
+
+	source := func(namespace, value string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: namespace,
+				Name:      "source",
+				Annotations: map[string]string{
+					common.ReplicationAllowed:           "true",
+					common.ReplicationAllowedNamespaces: "target",
+				},
+			},
+			Data: map[string]string{"value": value},
+		}
+	}
+	create := func(cm *corev1.ConfigMap) {
+		_, err := client.CoreV1().ConfigMaps(cm.Namespace).Create(ctx, cm, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+
+	create(source("source-a", "from-a"))
+	create(source("source-b", "from-b"))
+	create(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "target",
+			Name:        "config",
+			Annotations: map[string]string{common.ReplicateFromAnnotation: "source-a/source"},
+		},
+	})
+	require.Eventually(t, func() bool {
+		cm, err := get("target", "config")
+		return err == nil && cm.Data["value"] == "from-a"
+	}, waitFor, tick)
+
+	beforeRebind := atomic.LoadInt64(&targetUpdates)
+	target, err := get("target", "config")
+	require.NoError(t, err)
+	target.Annotations[common.ReplicateFromAnnotation] = "source-b/source"
+	update(t, target)
+	require.Eventually(t, func() bool {
+		cm, err := get("target", "config")
+		return err == nil && cm.Data["value"] == "from-b"
+	}, waitFor, tick)
+	time.Sleep(settle)
+	require.LessOrEqual(t, atomic.LoadInt64(&targetUpdates)-beforeRebind, int64(2),
+		"rebinding should settle after the user update and one replication update")
+
+	if syncByContent {
+		target, err = get("target", "config")
+		require.NoError(t, err)
+		target.Data["value"] = "manual edit"
+		update(t, target)
+		require.Eventually(t, func() bool {
+			cm, err := get("target", "config")
+			return err == nil && cm.Data["value"] == "from-b"
+		}, waitFor, tick)
+	}
+
+	target, err = get("target", "config")
+	require.NoError(t, err)
+	stableValue := target.Data["value"]
+
+	sourceA, err := get("source-a", "source")
+	require.NoError(t, err)
+	sourceA.Data["value"] = "stale source A"
+	update(t, sourceA)
+	time.Sleep(settle)
+	target, err = get("target", "config")
+	require.NoError(t, err)
+	require.Equal(t, stableValue, target.Data["value"], "updates from source A must stop after rebinding")
+	require.NoError(t, client.CoreV1().ConfigMaps("source-a").Delete(ctx, "source", metav1.DeleteOptions{}))
+	time.Sleep(settle)
+	target, err = get("target", "config")
+	require.NoError(t, err)
+	require.Equal(t, stableValue, target.Data["value"], "deleting source A must not clear the target")
+
+	sourceB, err := get("source-b", "source")
+	require.NoError(t, err)
+	sourceB.Data["value"] = "updated source B"
+	update(t, sourceB)
+	require.Eventually(t, func() bool {
+		cm, err := get("target", "config")
+		return err == nil && cm.Data["value"] == "updated source B"
+	}, waitFor, tick)
+
+	target, err = get("target", "config")
+	require.NoError(t, err)
+	delete(target.Annotations, common.ReplicateFromAnnotation)
+	update(t, target)
+	time.Sleep(settle)
+
+	sourceB, err = get("source-b", "source")
+	require.NoError(t, err)
+	sourceB.Data["value"] = "detached source B"
+	update(t, sourceB)
+	time.Sleep(settle)
+	target, err = get("target", "config")
+	require.NoError(t, err)
+	require.Equal(t, "updated source B", target.Data["value"], "detaching must preserve the current data")
+	require.NoError(t, client.CoreV1().ConfigMaps("source-b").Delete(ctx, "source", metav1.DeleteOptions{}))
+	time.Sleep(settle)
+	target, err = get("target", "config")
+	require.NoError(t, err)
+	require.Equal(t, "updated source B", target.Data["value"], "deleting a detached source must not clear the target")
+}
+
 // TestConfigMapReplicatorSecurity runs a config map replicator against a fake API server. All cases share one
 // replicator, because the namespace watcher is a process-wide singleton.
 func TestConfigMapReplicatorSecurity(t *testing.T) {
@@ -368,5 +504,14 @@ func TestConfigMapReplicatorSecurity(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, replica.OwnerReferences, 1)
 		require.Equal(t, "Namespace", replica.OwnerReferences[0].Kind)
+	})
+
+	t.Run("pull targets rebind to the current source", func(t *testing.T) {
+		t.Run("sync-by-content disabled", func(t *testing.T) {
+			runPullSourceRebindingScenario(t, false)
+		})
+		t.Run("sync-by-content enabled", func(t *testing.T) {
+			runPullSourceRebindingScenario(t, true)
+		})
 	})
 }

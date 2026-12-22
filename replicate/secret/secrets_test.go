@@ -1627,6 +1627,109 @@ func TestSecretReplicatorSyncByContent(t *testing.T) {
 		close(stop)
 	})
 
+	t.Run("rebinding a pull secret follows the new source", func(t *testing.T) {
+		createSource := func(name, value string) *corev1.Secret {
+			return &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: ns.Name,
+					Annotations: map[string]string{
+						common.ReplicationAllowed:           "true",
+						common.ReplicationAllowedNamespaces: ns.Name,
+					},
+				},
+				Type: corev1.SecretTypeOpaque,
+				Data: map[string][]byte{"credential": []byte(value)},
+			}
+		}
+		getTarget := func() (*corev1.Secret, error) {
+			return secrets.Get(ctx, "cred-target", metav1.GetOptions{})
+		}
+		updateSecret := func(secret *corev1.Secret) {
+			_, err := secrets.Update(ctx, secret, metav1.UpdateOptions{})
+			require.NoError(t, err)
+		}
+
+		sourceA := createSource("cred-a", "credential from A")
+		sourceB := createSource("cred-b", "credential from B")
+		_, err := secrets.Create(ctx, sourceA, metav1.CreateOptions{})
+		require.NoError(t, err)
+		_, err = secrets.Create(ctx, sourceB, metav1.CreateOptions{})
+		require.NoError(t, err)
+		target := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cred-target",
+				Namespace: ns.Name,
+				Annotations: map[string]string{
+					common.ReplicateFromAnnotation: common.MustGetKey(sourceA),
+				},
+			},
+			Type: corev1.SecretTypeOpaque,
+		}
+		_, err = secrets.Create(ctx, target, metav1.CreateOptions{})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			current, err := getTarget()
+			return err == nil && string(current.Data["credential"]) == "credential from A"
+		}, 3*time.Second, 20*time.Millisecond)
+
+		target, err = getTarget()
+		require.NoError(t, err)
+		target.Annotations[common.ReplicateFromAnnotation] = common.MustGetKey(sourceB)
+		updateSecret(target)
+		require.Eventually(t, func() bool {
+			current, err := getTarget()
+			return err == nil && string(current.Data["credential"]) == "credential from B"
+		}, 3*time.Second, 20*time.Millisecond)
+
+		// Sync-by-content must correct a manual edit using the newly selected source.
+		target, err = getTarget()
+		require.NoError(t, err)
+		target.Data["credential"] = []byte("manual edit")
+		updateSecret(target)
+		require.Eventually(t, func() bool {
+			current, err := getTarget()
+			return err == nil && string(current.Data["credential"]) == "credential from B"
+		}, 3*time.Second, 20*time.Millisecond)
+
+		sourceA, err = secrets.Get(ctx, sourceA.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		sourceA.Data["credential"] = []byte("stale source A")
+		updateSecret(sourceA)
+		require.NoError(t, secrets.Delete(ctx, sourceA.Name, metav1.DeleteOptions{}))
+		time.Sleep(300 * time.Millisecond)
+		target, err = getTarget()
+		require.NoError(t, err)
+		require.Equal(t, []byte("credential from B"), target.Data["credential"],
+			"updates and deletion of the old source must not affect the target")
+
+		sourceB, err = secrets.Get(ctx, sourceB.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		sourceB.Data["credential"] = []byte("updated source B")
+		updateSecret(sourceB)
+		require.Eventually(t, func() bool {
+			current, err := getTarget()
+			return err == nil && string(current.Data["credential"]) == "updated source B"
+		}, 3*time.Second, 20*time.Millisecond)
+
+		target, err = getTarget()
+		require.NoError(t, err)
+		delete(target.Annotations, common.ReplicateFromAnnotation)
+		updateSecret(target)
+		time.Sleep(300 * time.Millisecond)
+
+		sourceB, err = secrets.Get(ctx, sourceB.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		sourceB.Data["credential"] = []byte("detached source B")
+		updateSecret(sourceB)
+		require.NoError(t, secrets.Delete(ctx, sourceB.Name, metav1.DeleteOptions{}))
+		time.Sleep(300 * time.Millisecond)
+		target, err = getTarget()
+		require.NoError(t, err)
+		require.Equal(t, []byte("updated source B"), target.Data["credential"],
+			"detaching must preserve the current data through source updates and deletion")
+	})
+
 }
 
 type createInformerFunc func(factory informers.SharedInformerFactory) cache.SharedIndexInformer
